@@ -241,5 +241,51 @@ const order = (o) => ({ kind: "order", localId: o.id ?? "o", reduceOnly: false, 
   bigSb.dispose();
 }
 
+// --- resume after restart: temporary failures are retried, others end the run ---------
+{
+  const { StrategyService } = await imp("services/strategies.js");
+  const { PlatformError } = await imp("platforms/errors.js");
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  const rows = new Map(["rate", "net", "auth", "stopped", "always"].map((id) => [id, { id, status: "running", mode: "live" }]));
+  const logs = [];
+  const repo = {
+    runs: () => [...rows.values()].filter((r) => r.status === "running"),
+    run: (id) => rows.get(id),
+    addLog: (id, _t, msg) => logs.push(`${id}: ${msg}`),
+    finishRun: (id, status, reason) => Object.assign(rows.get(id), { status, reason }),
+  };
+  const svc = new StrategyService(repo, null, null, null, null, null, null);
+  const calls = {};
+  svc.launch = async (row) => {
+    calls[row.id] = (calls[row.id] ?? 0) + 1;
+    const n = calls[row.id];
+    if (row.id === "rate" && n < 3) throw new PlatformError("rate_limited", "Too many visits");
+    if (row.id === "net" && n < 2) throw new PlatformError("network", "Could not reach api.bybit.com: ECONNREFUSED");
+    if (row.id === "auth") throw new PlatformError("auth_failed", "bad key");
+    if (row.id === "stopped") throw new PlatformError("network", "down");
+    if (row.id === "always") throw new PlatformError("rate_limited", "still limited");
+  };
+  await svc.resumeAll([20, 20, 20]);
+  check(rows.get("auth").status === "error" && calls.auth === 1, "resume: non-temporary error ends the run at once", rows.get("auth"));
+  rows.get("stopped").status = "stopped"; // stopped by the user while its retry is pending
+  await sleep(150);
+  check(rows.get("rate").status === "running" && calls.rate === 3, "resume: rate limit retried until it works", calls);
+  check(rows.get("net").status === "running" && calls.net === 2, "resume: proxy not ready retried", calls);
+  check(calls.stopped === 1, "resume: a run stopped meanwhile is not retried", calls);
+  check(rows.get("always").status === "error" && calls.always === 4 && /after 4 attempts/.test(rows.get("always").reason), "resume: gives up after the last retry", rows.get("always"));
+  check(logs.some((l) => /^rate: resume attempt 1 failed .*retrying in 0 s/.test(l)), "resume: retries are logged on the run", logs);
+
+  // closeAll cancels pending retries
+  rows.set("late", { id: "late", status: "running", mode: "live" });
+  svc.launch = async (row) => {
+    calls[row.id] = (calls[row.id] ?? 0) + 1;
+    throw new PlatformError("rate_limited", "x");
+  };
+  await svc.resumeAll([30]);
+  await svc.closeAll();
+  await sleep(80);
+  check(calls.late === 1 && rows.get("late").status === "running", "resume: closeAll cancels pending retries (run stays running for the next start)", calls);
+}
+
 console.log(failures === 0 ? "\nALL STRATEGY CHECKS PASSED" : `\n${failures} CHECK(S) FAILED`);
 process.exit(failures === 0 ? 0 : 1);

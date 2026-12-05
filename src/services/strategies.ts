@@ -1,6 +1,6 @@
 import { Worker } from "node:worker_threads";
 import { logger } from "../logger.js";
-import { PlatformError } from "../platforms/errors.js";
+import { PlatformError, type PlatformErrorCode } from "../platforms/errors.js";
 import { RESOLUTION_MS, type Candle, type PlatformClient, type Resolution, type Tick, type Unsubscribe } from "../platforms/types.js";
 import type { AccountRepo, PlatformAccountRow } from "../repos/accounts.js";
 import type { ActivityRepo } from "../repos/activity.js";
@@ -27,6 +27,13 @@ const MAX_PARALLEL_BACKTESTS = 2;
 const TICK_DISPATCH_MS = 1000;
 const FLUSH_MS = 5000;
 const EQUITY_POINT_MS = 60_000;
+/**
+ * Waits between attempts to resume a run after a server restart (about 9 minutes in all). Only temporary failures are
+ * retried: the platform's rate limit (several runs and the PnL sync start at once), the outbound proxy not listening
+ * yet, platform hiccups.
+ */
+const RESUME_RETRY_DELAYS_MS = [5_000, 15_000, 30_000, 60_000, 120_000, 300_000];
+const RESUME_RETRYABLE: ReadonlySet<PlatformErrorCode> = new Set(["rate_limited", "network", "platform_error"]);
 
 export function costsFor(platform: string): CostModel {
   // Bybit: default non-VIP derivatives fees. IG: costs are in the spread.
@@ -141,6 +148,8 @@ export class StrategyService {
   private readonly active = new Map<string, ActiveRun>();
   private backtestsRunning = 0;
   private readonly backtestQueue: (() => void)[] = [];
+  private readonly resumeTimers = new Set<ReturnType<typeof setTimeout>>();
+  private closing = false;
 
   constructor(
     readonly repo: StrategyRepo,
@@ -342,22 +351,49 @@ export class StrategyService {
     return a.shutdown("stopped", reason, opts.closePositions ?? false);
   }
 
-  /** Restarts runs that were active before the server stopped. */
-  async resumeAll(): Promise<void> {
+  /**
+   * Restarts runs that were active before the server stopped. A run that fails for a temporary reason is retried in
+   * the background (RESUME_RETRY_DELAYS_MS); it stays "running" meanwhile and ends in "error" only when the retries
+   * are used up or the failure is not temporary.
+   */
+  async resumeAll(retryDelaysMs: readonly number[] = RESUME_RETRY_DELAYS_MS): Promise<void> {
+    this.closing = false;
     for (const row of this.repo.runs({ status: "running", limit: 1000 })) {
-      try {
-        await this.launch(row, true);
-        logger.info("strategy run resumed", { runId: row.id, mode: row.mode });
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err);
-        logger.warn("strategy run could not be resumed", { runId: row.id, err: msg });
-        this.repo.addLog(row.id, Date.now(), `ERROR could not resume after restart: ${msg}`);
-        this.repo.finishRun(row.id, "error", `could not resume after restart: ${msg}`);
+      await this.resumeRun(row.id, 0, retryDelaysMs);
+    }
+  }
+
+  private async resumeRun(runId: string, attempt: number, retryDelaysMs: readonly number[]): Promise<void> {
+    if (this.closing || this.active.has(runId)) return;
+    const row = this.repo.run(runId);
+    if (!row || row.status !== "running") return; // stopped while a retry was pending
+    try {
+      await this.launch(row, true);
+      logger.info("strategy run resumed", { runId, mode: row.mode, attempt: attempt + 1 });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      const delay = retryDelaysMs[attempt];
+      if (err instanceof PlatformError && RESUME_RETRYABLE.has(err.code) && delay !== undefined && !this.closing) {
+        logger.warn("strategy run could not be resumed yet, retrying", { runId, attempt: attempt + 1, retryInMs: delay, err: msg });
+        this.repo.addLog(runId, Date.now(), `resume attempt ${attempt + 1} failed (${msg}); retrying in ${Math.round(delay / 1000)} s`);
+        const timer = setTimeout(() => {
+          this.resumeTimers.delete(timer);
+          void this.resumeRun(runId, attempt + 1, retryDelaysMs).catch((e) => logger.warn("resuming strategy run failed", { runId, err: String(e) }));
+        }, delay);
+        this.resumeTimers.add(timer);
+        return;
       }
+      const tries = attempt > 0 ? ` (after ${attempt + 1} attempts)` : "";
+      logger.warn("strategy run could not be resumed", { runId, attempts: attempt + 1, err: msg });
+      this.repo.addLog(runId, Date.now(), `ERROR could not resume after restart${tries}: ${msg}`);
+      this.repo.finishRun(runId, "error", `could not resume after restart${tries}: ${msg}`);
     }
   }
 
   async closeAll(): Promise<void> {
+    this.closing = true;
+    for (const t of this.resumeTimers) clearTimeout(t);
+    this.resumeTimers.clear();
     for (const a of this.active.values()) a.suspend();
     this.active.clear();
   }
