@@ -123,9 +123,9 @@ or add ghcr.io registry credentials in Portainer.
 | `ALLOWED_HOSTS` | | Extra `Host` values if your proxy rewrites `Host`. |
 | `OAUTH_ALLOWED_REDIRECT_HOSTS` | `claude.ai,chatgpt.com` | Optional: only these clients may register. |
 | `SNAPSHOT_INTERVAL_MIN` / `PNL_SYNC_INTERVAL_MIN` | `5` / `15` | Equity snapshot and realized-PnL sync intervals. |
-| `OUTBOUND_PROXY` | `http://10.0.0.5:8888` | Optional HTTP proxy for platform API calls (static egress IP, see below). |
+| `OUTBOUND_PROXY` | `http://10.0.0.5:8888` | Optional proxy for platform API calls (static egress IP, see below): an HTTP proxy, or `socks5://host:port` to connect straight through a SOCKS5 server. |
 | `OUTBOUND_PROXY_PLATFORMS` | `bybit` | Platforms routed through `OUTBOUND_PROXY` (`*` = all). |
-| `OUTBOUND_PROXY_VIA` | `socks5://netbird:1080` | Optional SOCKS5 hop used to reach `OUTBOUND_PROXY` (e.g. a VPN sidecar). |
+| `OUTBOUND_PROXY_VIA` | `socks5://netbird:1080` | Optional SOCKS5 hop used to reach an HTTP `OUTBOUND_PROXY` (e.g. a VPN sidecar). |
 
 See [.env.example](.env.example) for everything else.
 
@@ -181,6 +181,12 @@ SOCKS5 port. NetBird example:
       OUTBOUND_PROXY: http://<proxy mesh IP>:8888
       OUTBOUND_PROXY_VIA: socks5://netbird:1080
 ```
+
+Without a proxy host: if your VPN can send the sidecar's traffic out through a peer with a static IP (NetBird: a
+route `0.0.0.0/0` via that peer, distributed only to the sidecar's group and applied automatically, with client
+routes enabled in the sidecar), point floorbroker straight at the sidecar's SOCKS5 port:
+`OUTBOUND_PROXY: socks5://netbird:1080` (no `OUTBOUND_PROXY_VIA`). Only the platforms in
+`OUTBOUND_PROXY_PLATFORMS` use the sidecar, so only their traffic takes that route. TLS stays end to end.
 
 ### Data
 

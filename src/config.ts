@@ -34,7 +34,7 @@ function bool(name: string, fallback: boolean): boolean {
 function proxyUrl(raw: string | undefined): string | null {
   if (!raw) return null;
   const u = new URL(raw);
-  if (u.protocol !== "http:" && u.protocol !== "https:") throw new Error("OUTBOUND_PROXY must be an http:// or https:// proxy URL");
+  if (!["http:", "https:", "socks5:", "socks5h:"].includes(u.protocol)) throw new Error("OUTBOUND_PROXY must be an http(s):// or socks5:// proxy URL");
   return raw;
 }
 

@@ -1,22 +1,48 @@
-import { Pool, ProxyAgent, fetch as undiciFetch } from "undici";
+import { Agent, Pool, ProxyAgent, buildConnector, fetch as undiciFetch, type Dispatcher } from "undici";
 import { PlatformError } from "./errors.js";
 import { socks5Connect } from "./socks.js";
 
 // --- outbound proxy -------------------------------------------------------------
 // Some platforms bind API keys to fixed IPs (Bybit). OUTBOUND_PROXY routes the
-// requests of selected platforms through an HTTP proxy with a static public IP.
-// OUTBOUND_PROXY_VIA (socks5://host:port) optionally reaches that proxy through a
-// SOCKS5 server, e.g. a NetBird sidecar in userspace (netstack) mode.
+// requests of selected platforms through a proxy with a static public IP:
+//   - http(s)://host:port – an HTTP CONNECT proxy; OUTBOUND_PROXY_VIA (socks5://host:port) optionally
+//     reaches that proxy through a SOCKS5 server, e.g. a NetBird sidecar in userspace (netstack) mode;
+//   - socks5://host:port – connections go straight through that SOCKS5 server (e.g. a NetBird sidecar whose
+//     traffic leaves through a routing peer with the static IP). TLS stays end to end.
 
-let proxy: { url: string; agent: ProxyAgent; platforms: Set<string> } | null = null;
+let proxy: { url: string; agent: Dispatcher; platforms: Set<string> } | null = null;
+
+/** undici Agent whose connections are opened through a SOCKS5 server (TLS on top for https/wss). */
+function socksAgent(socksUrl: URL): Agent {
+  const socksHost = socksUrl.hostname;
+  const socksPort = Number(socksUrl.port || 1080);
+  const tlsConnect = buildConnector({});
+  return new Agent({
+    connect: (opts, cb) => {
+      const https = opts.protocol === "https:";
+      const port = Number(opts.port) || (https ? 443 : 80);
+      socks5Connect(socksHost, socksPort, opts.hostname, port).then(
+        (socket) => {
+          if (https) tlsConnect({ ...opts, httpSocket: socket }, cb);
+          else cb(null, socket);
+        },
+        (e: Error) => cb(e, null),
+      );
+    },
+  });
+}
 
 export function configureOutboundProxy(url: string | null, platforms: string[], via: string | null = null): void {
   if (!url) {
     proxy = null;
     return;
   }
-  let agent: ProxyAgent;
-  if (via) {
+  let agent: Dispatcher;
+  const u = new URL(url);
+  if (u.protocol === "socks5:" || u.protocol === "socks5h:") {
+    if (via) throw new Error("OUTBOUND_PROXY_VIA only applies to an http(s):// OUTBOUND_PROXY");
+    agent = socksAgent(u);
+  } else if (via) {
     const v = new URL(via);
     if (v.protocol !== "socks5:" && v.protocol !== "socks5h:") throw new Error("OUTBOUND_PROXY_VIA must be a socks5:// URL");
     const socksHost = v.hostname;
@@ -46,7 +72,7 @@ export function usesProxy(platform: string | undefined): boolean {
 }
 
 /** undici dispatcher routing a platform through OUTBOUND_PROXY, if configured for it (used for WebSockets). */
-export function dispatcherFor(platform: string): ProxyAgent | undefined {
+export function dispatcherFor(platform: string): Dispatcher | undefined {
   return usesProxy(platform) ? proxy!.agent : undefined;
 }
 
